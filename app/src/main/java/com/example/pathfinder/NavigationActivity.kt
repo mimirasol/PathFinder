@@ -19,6 +19,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.WindowCompat
@@ -87,6 +88,11 @@ class NavigationActivity : AppCompatActivity(), OnMapReadyCallback {
 
     // ═════════ Lifecycle ═════════════════════════════════════════════════
     override fun onCreate(savedInstanceState: Bundle?) {
+        val isDark = getSharedPreferences("pathfinder_prefs", MODE_PRIVATE).getBoolean("dark_mode", false)
+        AppCompatDelegate.setDefaultNightMode(
+            if (isDark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+        )
+
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_navigation)
 
@@ -192,6 +198,19 @@ class NavigationActivity : AppCompatActivity(), OnMapReadyCallback {
         googleMap = map
         googleMap.uiSettings.isCompassEnabled = true
         googleMap.mapType = GoogleMap.MAP_TYPE_NORMAL
+
+        val isDark = getSharedPreferences("pathfinder_prefs", MODE_PRIVATE).getBoolean("dark_mode", false)
+        if (isDark) {
+            try {
+                googleMap.setMapStyle(
+                    MapStyleOptions.loadRawResourceStyle(this, R.raw.map_style_dark)
+                )
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        } else {
+            googleMap.setMapStyle(null)
+        }
 
         destination?.let {
             googleMap.addMarker(MarkerOptions().position(it).title("Destination"))

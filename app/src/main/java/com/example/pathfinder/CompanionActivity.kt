@@ -155,7 +155,7 @@ class CompanionActivity : AppCompatActivity(), OnMapReadyCallback {
     private fun joinCircle(code: String) {
         val uid = auth.currentUser?.uid ?: return
 
-        db.child("circles").child(code)
+        db.child("circles").child(code).child("createdBy")
             .addListenerForSingleValueEvent(object : ValueEventListener {
                 override fun onDataChange(snap: DataSnapshot) {
                     if (!snap.exists()) {

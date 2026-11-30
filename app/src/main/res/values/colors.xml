@@ -2,4 +2,15 @@
 <resources>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+
+    <color name="bg_surface">#FFFFFFFF</color>
+    <color name="text_primary">#1A202C</color>
+    <color name="text_secondary">#8A94A6</color>
+    <color name="accent_purple_bg">#F3F0FF</color>
+    <color name="accent_purple_stroke">#C4B9FF</color>
+    <color name="accent_purple_text">#5B4FCF</color>
+    <color name="search_bg">#FFFFFFFF</color>
+    <color name="search_text">#1A202C</color>
+    <color name="bottom_sheet_bg">#FFFFFFFF</color>
+    <color name="sheet_handle">#1A202C</color>
 </resources>

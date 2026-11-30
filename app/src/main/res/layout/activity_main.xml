@@ -51,16 +51,37 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
-                <!-- Greeting -->
-                <TextView
-                    android:layout_width="wrap_content"
+                <!-- Greeting & Theme Toggle -->
+                <LinearLayout
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:fontFamily="@font/gabarito"
-                    android:text="Where to today?"
-                    android:textSize="30sp"
-                    android:textColor="#1A202C"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
                     android:layout_marginTop="4dp"
-                    android:layout_marginBottom="20dp"/>
+                    android:layout_marginBottom="20dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:fontFamily="@font/gabarito"
+                        android:text="Where to today?"
+                        android:textSize="30sp"
+                        android:textColor="@color/text_primary"/>
+
+                    <ImageButton
+                        android:id="@+id/btnThemeToggle"
+                        android:layout_width="48dp"
+                        android:layout_height="48dp"
+                        android:background="@drawable/white_rounded_corners"
+                        android:backgroundTint="@color/accent_purple_bg"
+                        android:contentDescription="Toggle Theme"
+                        android:src="@drawable/ic_dark_mode"
+                        android:padding="12dp"
+                        android:stateListAnimator="@null"
+                        app:tint="@color/accent_purple_text"/>
+
+                </LinearLayout>
 
                 <!-- START — primary full-width CTA -->
                 <Button
@@ -93,10 +114,10 @@
                         android:text="Where Am I?"
                         android:fontFamily="@font/poppins_bold"
                         android:textSize="14sp"
-                        android:textColor="#5B4FCF"
-                        app:strokeColor="#C4B9FF"
+                        android:textColor="@color/accent_purple_text"
+                        app:strokeColor="@color/accent_purple_stroke"
                         app:strokeWidth="2dp"
-                        app:backgroundTint="#F3F0FF"
+                        app:backgroundTint="@color/accent_purple_bg"
                         app:cornerRadius="16dp"
                         android:stateListAnimator="@null"/>
 
@@ -125,10 +146,10 @@
                     android:text="👥  Companion"
                     android:fontFamily="@font/poppins_bold"
                     android:textSize="18sp"
-                    android:textColor="#5B4FCF"
-                    app:strokeColor="#C4B9FF"
+                    android:textColor="@color/accent_purple_text"
+                    app:strokeColor="@color/accent_purple_stroke"
                     app:strokeWidth="2dp"
-                    app:backgroundTint="#F3F0FF"
+                    app:backgroundTint="@color/accent_purple_bg"
                     app:cornerRadius="16dp"
                     android:layout_marginBottom="8dp"
                     android:stateListAnimator="@null"/>
@@ -141,7 +162,7 @@
                     android:text="Log Out"
                     android:fontFamily="@font/poppins"
                     android:textSize="13sp"
-                    android:textColor="#B0B8C8"
+                    android:textColor="@color/text_secondary"
                     android:layout_gravity="center_horizontal"
                     android:layout_marginTop="4dp"
                     android:layout_marginBottom="4dp"
@@ -169,10 +190,10 @@
             android:paddingStart="56dp"
             android:paddingEnd="56dp"
             android:hint="Search destination…"
-            android:textColorHint="#9AA3B0"
+            android:textColorHint="@color/text_secondary"
             android:inputType="text"
             android:fontFamily="@font/poppins"
-            android:textColor="#1A202C"
+            android:textColor="@color/search_text"
             android:textSize="15sp"
             android:background="@drawable/white_morerounded_corners"
             android:dropDownVerticalOffset="8dp"
@@ -186,6 +207,7 @@
             android:layout_marginStart="18dp"
             android:src="@drawable/ic_search"
             android:alpha="0.35"
+            app:tint="@color/text_primary"
             android:contentDescription="Search"
             android:scaleType="fitCenter" />
 
@@ -198,6 +220,7 @@
             android:layout_marginEnd="6dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:src="@drawable/ic_close"
+            app:tint="@color/text_primary"
             android:contentDescription="Clear search"
             android:visibility="gone" />
 

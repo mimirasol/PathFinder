@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+
+    <color name="bg_surface">#161722</color>
+    <color name="text_primary">#F1F5F9</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="accent_purple_bg">#282640</color>
+    <color name="accent_purple_stroke">#5E52A8</color>
+    <color name="accent_purple_text">#B2A5FF</color>
+    <color name="search_bg">#222336</color>
+    <color name="search_text">#F1F5F9</color>
+    <color name="bottom_sheet_bg">#1C1D2D</color>
+    <color name="sheet_handle">#94A3B8</color>
+</resources>

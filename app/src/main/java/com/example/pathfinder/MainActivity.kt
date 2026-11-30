@@ -17,11 +17,13 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.util.LruCache
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -38,12 +40,19 @@ import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.net.URL
 import java.util.*
+import java.util.concurrent.TimeUnit
 
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -56,6 +65,30 @@ private data class OSMPlace(
     val latitude: Double,
     val longitude: Double
 )
+
+internal class NoFilterArrayAdapter<T>(
+    context: android.content.Context,
+    resource: Int,
+    private val items: List<T>
+) : ArrayAdapter<T>(context, resource, items) {
+
+    private val noFilter = object : android.widget.Filter() {
+        override fun performFiltering(constraint: CharSequence?): FilterResults {
+            val results = FilterResults()
+            results.values = items
+            results.count = items.size
+            return results
+        }
+
+        override fun publishResults(constraint: CharSequence?, results: FilterResults?) {
+            notifyDataSetChanged()
+        }
+    }
+
+    override fun getFilter(): android.widget.Filter {
+        return noFilter
+    }
+}
 
 class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
@@ -91,11 +124,26 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     companion object {
         private const val LOCATION_PERMISSION_REQUEST = 1000
         private const val ONLINE_THRESHOLD_MS = 5 * 60 * 1000L
+
+        private val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private val searchCache = LruCache<String, List<OSMPlace>>(50)
     }
 
     // ═════════ Lifecycle ══════════════════════════════════════════════════
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val isDark = getSharedPreferences("pathfinder_prefs", MODE_PRIVATE).getBoolean("dark_mode", false)
+        AppCompatDelegate.setDefaultNightMode(
+            if (isDark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+        )
+
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
@@ -155,6 +203,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }
 
         btnCompanion = findViewById(R.id.btnCompanion)
+
+        val btnThemeToggle = findViewById<ImageButton>(R.id.btnThemeToggle)
+        updateThemeToggleIcon()
+        btnThemeToggle.setOnClickListener {
+            toggleDarkMode()
+        }
 
         findViewById<Button>(R.id.btnWhereAmI).setOnClickListener {
             val current = currentLocation ?: run {
@@ -412,94 +466,167 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun fetchNearbyLandmarks(current: LatLng): List<OSMPlace> {
+        val lat = current.latitude
+        val lon = current.longitude
+
+        // Search immediate 200m radius first (places actually near user)
         val query = """
-            [out:json][timeout:25];
-            nwr(around:50,${current.latitude},${current.longitude})["name"];
-            out center;
+            [out:json][timeout:5];
+            (
+              node(around:200,$lat,$lon)["name"]["amenity"];
+              node(around:200,$lat,$lon)["name"]["shop"];
+              node(around:200,$lat,$lon)["name"]["tourism"];
+              node(around:200,$lat,$lon)["name"]["historic"];
+              node(around:200,$lat,$lon)["name"]["leisure"];
+              way(around:200,$lat,$lon)["name"]["amenity"];
+              way(around:200,$lat,$lon)["name"]["shop"];
+              way(around:200,$lat,$lon)["name"]["tourism"];
+              node(around:200,$lat,$lon)["name"];
+            );
+            out center 15;
         """.trimIndent()
 
-        val connection = URL(
-            "https://overpass-api.de/api/interpreter"
-        ).openConnection() as HttpURLConnection
+        val endpoints = listOf(
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+            "https://lz4.overpass-api.de/api/interpreter"
+        )
 
+        for (endpoint in endpoints) {
+            var connection: HttpURLConnection? = null
+            try {
+                val url = URL(endpoint)
+                connection = url.openConnection() as HttpURLConnection
+                connection.requestMethod = "POST"
+                connection.doOutput = true
+                connection.connectTimeout = 5000
+                connection.readTimeout = 5000
+                connection.setRequestProperty("User-Agent", "PathfinderAndroid/1.0")
+                connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+
+                val requestBody = "data=" + URLEncoder.encode(query, "UTF-8")
+                connection.outputStream.use {
+                    it.write(requestBody.toByteArray(Charsets.UTF_8))
+                }
+
+                if (connection.responseCode == HttpURLConnection.HTTP_OK) {
+                    val response = connection.inputStream.bufferedReader().use { it.readText() }
+                    val elements = JSONObject(response).optJSONArray("elements") ?: JSONArray()
+                    val places = mutableListOf<OSMPlace>()
+
+                    for (i in 0 until elements.length()) {
+                        val item = elements.getJSONObject(i)
+                        val tags = item.optJSONObject("tags") ?: continue
+                        val name = tags.optString("name").takeIf { it.isNotBlank() } ?: continue
+
+                        if (name.equals("point of interest", ignoreCase = true)) continue
+
+                        val pLat = if (item.has("lat")) item.getDouble("lat") else item.optJSONObject("center")?.optDouble("lat") ?: 0.0
+                        val pLon = if (item.has("lon")) item.getDouble("lon") else item.optJSONObject("center")?.optDouble("lon") ?: 0.0
+
+                        if (pLat != 0.0 && pLon != 0.0) {
+                            val distance = FloatArray(1)
+                            Location.distanceBetween(lat, lon, pLat, pLon, distance)
+                            // Strict cutoff: only keep places within 300m max
+                            if (distance[0] <= 300f) {
+                                places.add(OSMPlace(name, pLat, pLon))
+                            }
+                        }
+                    }
+
+                    if (places.isNotEmpty()) {
+                        return places
+                            .distinctBy { it.name }
+                            .sortedBy { place ->
+                                val distance = FloatArray(1)
+                                Location.distanceBetween(lat, lon, place.latitude, place.longitude, distance)
+                                distance[0]
+                            }
+                            .take(5)
+                    }
+                }
+            } catch (e: Exception) {
+                // Try next endpoint
+            } finally {
+                connection?.disconnect()
+            }
+        }
+
+        // Nominatim Bounded Viewbox Search fallback (within ~500m of user)
+        var connection: HttpURLConnection? = null
         try {
-            connection.requestMethod = "POST"
-            connection.doOutput = true
-            connection.connectTimeout = 15000
-            connection.readTimeout = 40000
+            val viewboxDelta = 0.005 // ~500m bounding box
+            val minLon = lon - viewboxDelta
+            val maxLon = lon + viewboxDelta
+            val minLat = lat - viewboxDelta
+            val maxLat = lat + viewboxDelta
 
-            connection.setRequestProperty(
-                "User-Agent",
-                "PathfinderAndroid/1.0"
-            )
-            connection.setRequestProperty(
-                "Content-Type",
-                "application/x-www-form-urlencoded; charset=UTF-8"
-            )
-
-            val requestBody = "data=" + URLEncoder.encode(query, "UTF-8")
-
-            connection.outputStream.use {
-                it.write(requestBody.toByteArray(Charsets.UTF_8))
-            }
-
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                throw Exception("Landmark request failed: ${connection.responseCode}")
-            }
-
-            val response = connection.inputStream.bufferedReader().use {
-                it.readText()
-            }
-
-            val elements = JSONObject(response).getJSONArray("elements")
+            val categories = listOf("restaurant", "fast_food", "cafe", "store", "bank", "school", "park", "pharmacy")
             val places = mutableListOf<OSMPlace>()
 
-            for (i in 0 until elements.length()) {
-                val item = elements.getJSONObject(i)
-                val name = item.optJSONObject("tags")
-                    ?.optString("name")
-                    ?.takeIf { it.isNotBlank() }
-                    ?: continue
+            for (cat in categories) {
+                val nominatimUrl = "https://nominatim.openstreetmap.org/search" +
+                        "?format=jsonv2&limit=5&bounded=1" +
+                        "&viewbox=$minLon,$maxLat,$maxLon,$minLat" +
+                        "&q=$cat"
 
-                val latitude: Double
-                val longitude: Double
+                try {
+                    val url = URL(nominatimUrl)
+                    val conn = url.openConnection() as HttpURLConnection
+                    conn.requestMethod = "GET"
+                    conn.connectTimeout = 3000
+                    conn.readTimeout = 3000
+                    conn.setRequestProperty("User-Agent", "PathfinderAndroid/1.0")
 
-                if (item.has("lat") && item.has("lon")) {
-                    latitude = item.getDouble("lat")
-                    longitude = item.getDouble("lon")
-                } else {
-                    val center = item.optJSONObject("center") ?: continue
-                    latitude = center.getDouble("lat")
-                    longitude = center.getDouble("lon")
+                    if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                        val response = conn.inputStream.bufferedReader().use { it.readText() }
+                        val jsonArray = JSONArray(response)
+
+                        for (i in 0 until jsonArray.length()) {
+                            val item = jsonArray.getJSONObject(i)
+                            val name = item.optString("name").takeIf { it.isNotBlank() }
+                                ?: item.optString("display_name").split(",").firstOrNull()?.trim()
+                                ?: continue
+
+                            if (name.equals("point of interest", ignoreCase = true)) continue
+
+                            val pLat = item.optDouble("lat", 0.0)
+                            val pLon = item.optDouble("lon", 0.0)
+
+                            if (pLat != 0.0 && pLon != 0.0) {
+                                val distance = FloatArray(1)
+                                Location.distanceBetween(lat, lon, pLat, pLon, distance)
+                                if (distance[0] <= 1000f) {
+                                    places.add(OSMPlace(name, pLat, pLon))
+                                }
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                } catch (e: Exception) {
+                    // Try next category
                 }
 
-                places.add(
-                    OSMPlace(
-                        name = name,
-                        latitude = latitude,
-                        longitude = longitude
-                    )
-                )
+                if (places.size >= 5) break
             }
 
-            return places
-                .distinctBy { it.name }
-                .sortedBy { place ->
-                    val distance = FloatArray(1)
-                    Location.distanceBetween(
-                        current.latitude,
-                        current.longitude,
-                        place.latitude,
-                        place.longitude,
-                        distance
-                    )
-                    distance[0]
-                }
-                .take(5)
-
+            if (places.isNotEmpty()) {
+                return places
+                    .distinctBy { it.name }
+                    .sortedBy { place ->
+                        val distance = FloatArray(1)
+                        Location.distanceBetween(lat, lon, place.latitude, place.longitude, distance)
+                        distance[0]
+                    }
+                    .take(5)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
         } finally {
-            connection.disconnect()
+            connection?.disconnect()
         }
+
+        return emptyList()
     }
 
     // Retry the landmark request once if Overpass returns a temporary server error.
@@ -530,8 +657,49 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }
     }
 
+    private fun isDarkModeActive(): Boolean {
+        val prefs = getSharedPreferences("pathfinder_prefs", MODE_PRIVATE)
+        return prefs.getBoolean("dark_mode", false)
+    }
+
+    private fun updateThemeToggleIcon() {
+        val btnThemeToggle = findViewById<ImageButton>(R.id.btnThemeToggle) ?: return
+        if (isDarkModeActive()) {
+            btnThemeToggle.setImageResource(R.drawable.ic_light_mode)
+        } else {
+            btnThemeToggle.setImageResource(R.drawable.ic_dark_mode)
+        }
+    }
+
+    private fun toggleDarkMode() {
+        val newMode = !isDarkModeActive()
+        getSharedPreferences("pathfinder_prefs", MODE_PRIVATE)
+            .edit()
+            .putBoolean("dark_mode", newMode)
+            .apply()
+
+        val mode = if (newMode) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+        AppCompatDelegate.setDefaultNightMode(mode)
+    }
+
+    private fun updateMapStyle() {
+        if (!::googleMap.isInitialized) return
+        if (isDarkModeActive()) {
+            try {
+                googleMap.setMapStyle(
+                    MapStyleOptions.loadRawResourceStyle(this, R.raw.map_style_dark)
+                )
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        } else {
+            googleMap.setMapStyle(null)
+        }
+    }
+
     override fun onMapReady(map: GoogleMap) {
         googleMap = map
+        updateMapStyle()
 
         if (ContextCompat.checkSelfPermission(
                 this,
@@ -916,6 +1084,123 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     // ═════════ Autocomplete ═══════════════════════════════════════════════
 
+    private fun formatPlaceDisplayName(item: JSONObject): String {
+        val name = item.optString("name").takeIf { it.isNotBlank() }
+        val displayName = item.optString("display_name")
+        val address = item.optJSONObject("address")
+
+        if (address != null) {
+            val houseNumber = address.optString("house_number").takeIf { it.isNotBlank() }
+            val road = address.optString("road").takeIf { it.isNotBlank() }
+                ?: address.optString("pedestrian").takeIf { it.isNotBlank() }
+            val suburb = address.optString("suburb").takeIf { it.isNotBlank() }
+                ?: address.optString("neighbourhood").takeIf { it.isNotBlank() }
+                ?: address.optString("quarter").takeIf { it.isNotBlank() }
+            val city = address.optString("city").takeIf { it.isNotBlank() }
+                ?: address.optString("town").takeIf { it.isNotBlank() }
+                ?: address.optString("municipality").takeIf { it.isNotBlank() }
+
+            val mainTitle = name ?: displayName.split(",").firstOrNull()?.trim() ?: "Place"
+
+            val locationParts = listOfNotNull(
+                houseNumber?.let { "#$it" },
+                road,
+                suburb,
+                city
+            ).filter { it.isNotBlank() }
+
+            val locationSubtitle = locationParts.distinct().joinToString(", ")
+
+            if (locationSubtitle.isNotBlank() && !mainTitle.contains(locationSubtitle, ignoreCase = true)) {
+                return "$mainTitle — $locationSubtitle"
+            }
+            return mainTitle
+        }
+
+        val parts = displayName.split(",").map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (parts.size >= 3) {
+            return "${parts[0]} — ${parts[1]}, ${parts[2]}"
+        } else if (parts.size == 2) {
+            return "${parts[0]} — ${parts[1]}"
+        }
+        return displayName
+    }
+
+    private fun fetchOverpassPOIs(query: String, lat: Double, lon: Double): List<OSMPlace> {
+        try {
+            val safeQuery = query.replace("[^a-zA-Z0-9 ]".toRegex(), "").trim()
+            if (safeQuery.length < 2) return emptyList()
+
+            val overpassQuery = """
+                [out:json][timeout:3];
+                (
+                  node(around:15000,$lat,$lon)["name"~"$safeQuery",i];
+                  way(around:15000,$lat,$lon)["name"~"$safeQuery",i];
+                );
+                out center 10;
+            """.trimIndent()
+
+            val endpoints = listOf(
+                "https://overpass-api.de/api/interpreter",
+                "https://overpass.kumi.systems/api/interpreter"
+            )
+
+            for (endpoint in endpoints) {
+                try {
+                    val formBody = FormBody.Builder()
+                        .add("data", overpassQuery)
+                        .build()
+
+                    val request = Request.Builder()
+                        .url(endpoint)
+                        .header("User-Agent", "PathfinderAndroid/1.0")
+                        .post(formBody)
+                        .build()
+
+                    val places = sharedHttpClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val bodyString = response.body?.string() ?: ""
+                            val elements = JSONObject(bodyString).optJSONArray("elements") ?: JSONArray()
+                            val itemsList = mutableListOf<OSMPlace>()
+
+                            for (i in 0 until elements.length()) {
+                                val item = elements.getJSONObject(i)
+                                val tags = item.optJSONObject("tags") ?: continue
+                                val name = tags.optString("name").takeIf { it.isNotBlank() } ?: continue
+
+                                val pLat = if (item.has("lat")) item.getDouble("lat") else item.optJSONObject("center")?.optDouble("lat") ?: 0.0
+                                val pLon = if (item.has("lon")) item.getDouble("lon") else item.optJSONObject("center")?.optDouble("lon") ?: 0.0
+
+                                if (pLat != 0.0 && pLon != 0.0) {
+                                    val road = tags.optString("addr:street").takeIf { it.isNotBlank() }
+                                    val suburb = tags.optString("addr:suburb").takeIf { it.isNotBlank() }
+                                    val city = tags.optString("addr:city").takeIf { it.isNotBlank() }
+
+                                    val locationDetails = listOfNotNull(road, suburb, city).distinct().joinToString(", ")
+                                    val formattedName = if (locationDetails.isNotBlank()) "$name — $locationDetails" else name
+
+                                    itemsList.add(OSMPlace(formattedName, pLat, pLon))
+                                }
+                            }
+                            itemsList
+                        } else emptyList()
+                    }
+
+                    if (places.isNotEmpty()) return places
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // Try next endpoint
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return emptyList()
+    }
+
     private fun setupDestinationAutocomplete() {
         txtDestination.doOnTextChanged { text, _, _, _ ->
             if (isSelectingDestination) return@doOnTextChanged
@@ -929,14 +1214,14 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
             val query = text.toString().trim()
 
-            if (query.length >= 3) {
+            if (query.length >= 2) {
                 fetchAutocomplete(query)
             } else {
                 autocompleteJob?.cancel()
                 autocompleteResults = emptyList()
 
                 txtDestination.setAdapter(
-                    ArrayAdapter(this, R.layout.item_autocomplete, emptyList<String>())
+                    NoFilterArrayAdapter(this, R.layout.item_autocomplete, emptyList<String>())
                 )
                 txtDestination.dismissDropDown()
             }
@@ -961,70 +1246,133 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     private fun fetchAutocomplete(query: String) {
         autocompleteJob?.cancel()
 
+        val cacheKey = query.trim().lowercase()
+
+        // 1. Check in-memory LruCache FIRST (0ms delay!)
+        val cached = searchCache.get(cacheKey)
+        if (cached != null) {
+            autocompleteResults = cached
+            txtDestination.setAdapter(
+                NoFilterArrayAdapter(
+                    this@MainActivity,
+                    R.layout.item_autocomplete,
+                    cached.map { it.name }
+                )
+            )
+            if (cached.isNotEmpty()) {
+                txtDestination.showDropDown()
+            }
+            return
+        }
+
+        // 2. Perform network search with OkHttpClient keep-alive pool
         autocompleteJob = lifecycleScope.launch {
-            // Debounce requests so we don't send one for every keystroke.
-            delay(1000)
+            delay(250)
 
             try {
-                val results = withContext(Dispatchers.IO) {
-                    val encodedQuery = URLEncoder.encode(query, "UTF-8")
-                    val url = URL(
-                        "https://nominatim.openstreetmap.org/search" +
-                                "?q=$encodedQuery&format=jsonv2&limit=5"
-                    )
+                var userLat = 0.0
+                var userLon = 0.0
 
-                    val connection = url.openConnection() as HttpURLConnection
+                currentLocation?.let { loc ->
+                    userLat = loc.latitude
+                    userLon = loc.longitude
+                }
 
+                val encodedQuery = withContext(Dispatchers.IO) {
+                    URLEncoder.encode(query.trim(), "UTF-8")
+                }
+
+                var locationBias = ""
+                if (userLat != 0.0 && userLon != 0.0) {
+                    val viewbox = "${userLon - 0.5},${userLat + 0.5},${userLon + 0.5},${userLat - 0.5}"
+                    locationBias = "&lat=$userLat&lon=$userLon&viewbox=$viewbox"
+                }
+
+                // Step 1: Fetch Nominatim addresses and show immediately
+                val nominatimPlaces = withContext(Dispatchers.IO) {
                     try {
-                        connection.requestMethod = "GET"
-                        connection.connectTimeout = 10000
-                        connection.readTimeout = 10000
-                        connection.setRequestProperty(
-                            "User-Agent",
-                            "PathfinderAndroid/1.0"
-                        )
+                        val urlString = "https://nominatim.openstreetmap.org/search" +
+                                "?q=$encodedQuery&format=jsonv2&limit=10&addressdetails=1&extratags=1&dedupe=1$locationBias"
 
-                        if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-                            throw Exception("Search request failed: ${connection.responseCode}")
+                        val request = Request.Builder()
+                            .url(urlString)
+                            .header("User-Agent", "PathfinderAndroid/1.0")
+                            .build()
+
+                        sharedHttpClient.newCall(request).execute().use { response ->
+                            if (response.isSuccessful) {
+                                val bodyString = response.body?.string() ?: ""
+                                val jsonArray = JSONArray(bodyString)
+
+                                (0 until jsonArray.length()).mapNotNull { index ->
+                                    val item = jsonArray.getJSONObject(index)
+                                    val formattedName = formatPlaceDisplayName(item)
+                                    val lat = item.optDouble("lat", 0.0)
+                                    val lon = item.optDouble("lon", 0.0)
+
+                                    if (lat != 0.0 && lon != 0.0) {
+                                        OSMPlace(formattedName, lat, lon)
+                                    } else null
+                                }
+                            } else emptyList()
                         }
-
-                        val response = connection.inputStream.bufferedReader().use {
-                            it.readText()
-                        }
-
-                        val jsonArray = JSONArray(response)
-
-                        (0 until jsonArray.length()).map { index ->
-                            val item = jsonArray.getJSONObject(index)
-
-                            OSMPlace(
-                                name = item.getString("display_name"),
-                                latitude = item.getDouble("lat"),
-                                longitude = item.getDouble("lon")
-                            )
-                        }
-                    } finally {
-                        connection.disconnect()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        emptyList()
                     }
                 }
 
-                // Don't show results for an outdated query.
-                if (txtDestination.text.toString().trim() == query) {
-                    autocompleteResults = results
-
-                    txtDestination.setAdapter(
-                        ArrayAdapter(
-                            this@MainActivity,
-                            R.layout.item_autocomplete,
-                            results.map { it.name }
+                // Show Nominatim places immediately if available!
+                if (txtDestination.text.toString().trim().equals(query.trim(), ignoreCase = true)) {
+                    if (nominatimPlaces.isNotEmpty()) {
+                        autocompleteResults = nominatimPlaces
+                        txtDestination.setAdapter(
+                            NoFilterArrayAdapter(
+                                this@MainActivity,
+                                R.layout.item_autocomplete,
+                                nominatimPlaces.map { it.name }
+                            )
                         )
-                    )
-
-                    if (results.isNotEmpty()) {
                         txtDestination.showDropDown()
                     }
                 }
 
+                // Step 2: Fetch Overpass POIs and merge
+                if (userLat != 0.0 && userLon != 0.0) {
+                    val overpassPlaces = withContext(Dispatchers.IO) {
+                        fetchOverpassPOIs(query, userLat, userLon)
+                    }
+
+                    if (overpassPlaces.isNotEmpty() && txtDestination.text.toString().trim().equals(query.trim(), ignoreCase = true)) {
+                        val combined = (nominatimPlaces + overpassPlaces).distinctBy { it.name }
+                        val sorted = combined.sortedBy { place ->
+                            val distance = FloatArray(1)
+                            Location.distanceBetween(userLat, userLon, place.latitude, place.longitude, distance)
+                            distance[0]
+                        }
+
+                        searchCache.put(cacheKey, sorted)
+                        autocompleteResults = sorted
+
+                        txtDestination.setAdapter(
+                            NoFilterArrayAdapter(
+                                this@MainActivity,
+                                R.layout.item_autocomplete,
+                                sorted.map { it.name }
+                            )
+                        )
+                        txtDestination.showDropDown()
+                    } else if (nominatimPlaces.isNotEmpty()) {
+                        searchCache.put(cacheKey, nominatimPlaces)
+                    }
+                } else if (nominatimPlaces.isNotEmpty()) {
+                    searchCache.put(cacheKey, nominatimPlaces)
+                }
+
+            } catch (e: CancellationException) {
+                // Ignore coroutine cancellation when user continues typing
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             }
